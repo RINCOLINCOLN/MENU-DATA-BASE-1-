@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useToast } from '../contexts/ToastContext'
 import SkeletonLoader from '../components/SkeletonLoader'
+import ConfirmDialog from '../components/ConfirmDialog'
 import { FONT_FAMILIES, TEXT_COLORS, FONT_SIZES } from '../components/TextZoneEditor'
 import api from '../lib/api'
 
@@ -124,6 +125,8 @@ export default function MenuPage() {
   const [loading, setLoading] = useState(true)
   const [editingId, setEditingId] = useState(null)
   const [addOpen, setAddOpen] = useState(false)
+  const [pendingDelete, setPendingDelete] = useState(null)
+  const [deleting, setDeleting] = useState(false)
   const [screenUuid, setScreenUuid] = useState(null) // UUID for API calls
 
   // Fetch screen to get UUID, then fetch menu items + template text zones
@@ -181,13 +184,20 @@ export default function MenuPage() {
     } catch (err) { addToast(err.message || 'Failed to add item', 'error') }
   }
 
-  const handleDelete = async (itemId) => {
-    if (!confirm('Delete this item?')) return
+  // In-app confirmation, not window.confirm — that is suppressed in an
+  // installed PWA on a phone and made delete a silent no-op.
+  const handleDelete = async (item) => {
+    setDeleting(true)
     try {
-      await api.deleteMenuItem(itemId)
-      addToast('Item deleted', 'success')
-      fetchScreenAndItems()
-    } catch (err) { addToast(err.message || 'Delete failed', 'error') }
+      await api.deleteMenuItem(item.id)
+      addToast(`"${item.name}" deleted`, 'success')
+      setPendingDelete(null)
+      await fetchScreenAndItems()
+    } catch (err) {
+      addToast(err.message || 'Delete failed', 'error')
+      setPendingDelete(null)
+    }
+    setDeleting(false)
   }
 
   if (loading) return <SkeletonLoader />
@@ -257,7 +267,7 @@ export default function MenuPage() {
                       </button>
                       <button onClick={() => setEditingId(item.id)}
                         className="p-1.5 hover:bg-gray-200 rounded text-brand-muted">✏️</button>
-                      <button onClick={() => handleDelete(item.id)}
+                      <button onClick={() => setPendingDelete(item)}
                         className="p-1.5 hover:bg-red-100 rounded text-red-400">🗑️</button>
                     </div>
                   </div>
@@ -271,6 +281,14 @@ export default function MenuPage() {
       {addOpen && (
         <AddItemModal zones={zones} onSave={handleAddItem} onClose={() => setAddOpen(false)} />
       )}
+      <ConfirmDialog
+        open={!!pendingDelete}
+        title={pendingDelete ? `Delete "${pendingDelete.name || 'this item'}"?` : ''}
+        message="It comes off the menu board on every screen using it. This can't be undone."
+        busy={deleting}
+        onConfirm={() => handleDelete(pendingDelete)}
+        onCancel={() => { if (!deleting) setPendingDelete(null) }}
+      />
     </div>
   )
 }
