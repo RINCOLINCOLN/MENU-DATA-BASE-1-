@@ -490,3 +490,30 @@ html, body {
  * (full frame, pillarbox/letterbox on the mismatch axis) centered on the same
  * rectangle, so text overlays align with the video on ANY aspect ratio
  * (laptop, tablet, TV, portrait). Landscape screens stay full-bleed (cover). */
+
+/* ── Sync-group warning ─────────────────────────────────────────────────
+   Shown only when grouped screens carry videos of different lengths: two TVs
+   cannot loop in step, so we say so (naming both durations) instead of letting
+   the pair drift apart silently. */
+#sync-warning {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 320;
+  max-width: min(1100px, 92vw);
+  padding: 14px 20px;
+  border-radius: 10px;
+  background: rgba(120, 53, 15, 0.94);
+  border: 1px solid #f6ad55;
+  color: #fefcbf;
+  font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+  font-size: 17px;
+  line-height: 1.45;
+  text-align: center;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+}
+
+#sync-warning.hidden {
+  display: none;
+}

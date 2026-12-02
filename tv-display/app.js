@@ -12,6 +12,13 @@
   const WS_RECONNECT_MS = 5 * 1000;           // WebSocket reconnect delay
   const DATA_STALE_MS = 30 * 1000;            // Data considered stale after 30s
   const API_BASE = '/api';
+  // ── Synchronised playback (two TVs, one timeline) ──────────────────────
+  const SYNC_TICK_MS = 250;        // how often the engine checks its drift
+  const SYNC_SEEK_MS = 250;        // drift beyond this → hard seek to target
+  const SYNC_NUDGE_MS = 60;        // drift beyond this → playbackRate nudge
+  const SYNC_RATE_UP = 1.02;       // behind target → speed up a touch
+  const SYNC_RATE_DOWN = 0.98;     // ahead of target → slow down a touch
+  const SYNC_OFFSET_TTL_MS = 60 * 1000; // re-take the clock offset at least this often
   const WS_BASE = (() => {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     return `${proto}//${location.host}`;
@@ -39,6 +46,26 @@
     bgType: 'video',           // Background type from layout ('video'|'image'|'color'|'none')
     initResolve: null,
     initPromise: null,
+  };
+
+  // ── Sync engine state ─────────────────────────────────────────────────
+  // Populated only for screens that belong to a sync group; an ungrouped
+  // screen never enters this code path and behaves exactly as before.
+  const syncState = {
+    data: null,          // last `sync` object from the server
+    group: null,         // group name we are currently following
+    offsetMs: 0,         // server clock − client clock
+    bestRttMs: Infinity, // RTT of the sample the offset came from
+    offsetAt: 0,
+    driftMs: 0,
+    targetMs: 0,
+    currentMs: 0,
+    rate: 1,
+    seeks: 0,
+    nudges: 0,
+    blocked: false,      // durations differ → warn, do not chase
+    timer: null,
+    lastWarning: null,
   };
 
   // ── DOM References (set on init) ─────────────────────────────────────
@@ -256,11 +283,20 @@
 
   async function fetchScreenData() {
     const url = `${API_BASE}/screens/${state.slug}/data`;
+    // Time the round trip so the sync engine can turn `sync.server_now` into a
+    // client↔server clock offset instead of trusting the device clock.
+    const t0 = Date.now();
     const response = await fetch(url, { cache: 'no-store' });
+    const t1 = Date.now();
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
     }
-    return await response.json();
+    const data = await response.json();
+    if (data && typeof data === 'object') {
+      data.__rtt = t1 - t0;
+      data.__mid = (t0 + t1) / 2;
+    }
+    return data;
   }
 
   // ── Board Orientation (design surface) ───────────────────────────────
@@ -338,6 +374,9 @@
 
     // Update template config
     state.templateConfig = data.template || state.templateConfig;
+
+    // Synchronised playback: adopt the group timeline (no-op when ungrouped).
+    updateSync(data);
 
     // Update video source
     const videoUrl = data.template && data.template.video_url;
@@ -560,6 +599,172 @@
     });
   }
 
+  // ── Synchronised playback engine ────────────────────────────────────
+  // Two TVs, one timeline: the server persists the group's epoch anchor, each
+  // TV derives its position from it and corrects only its own drift.
+  //   target = ((serverNow - anchor_ms) % duration_ms)
+  // Small drift is closed by nudging playbackRate (1.02 / 0.98); only a large
+  // drift (>250ms) earns a visible seek. Offline the engine keeps running on
+  // the last known offset from the local cache, and re-syncs when data returns.
+  function updateSync(data) {
+    const sync = data && data.sync ? data.sync : null;
+    if (!sync) {
+      if (syncState.group) teardownSync();
+      return;
+    }
+
+    // Clock offset sample: server_now vs the midpoint of the request. Keep the
+    // sample with the lowest RTT (least uncertainty), refresh it every minute.
+    const now = Date.now();
+    const serverNow = Number(sync.server_now);
+    if (Number.isFinite(serverNow)) {
+      const mid = typeof data.__mid === 'number' ? data.__mid : now;
+      const rtt = typeof data.__rtt === 'number' ? data.__rtt : 0;
+      const stale = now - syncState.offsetAt > SYNC_OFFSET_TTL_MS;
+      if (syncState.group !== sync.group || stale || rtt < syncState.bestRttMs) {
+        syncState.offsetMs = serverNow - mid;
+        syncState.bestRttMs = rtt;
+        syncState.offsetAt = now;
+      }
+    }
+
+    if (syncState.group !== sync.group) {
+      console.log('[Sync] Following group:', sync.group);
+      syncState.seeks = 0;
+      syncState.nudges = 0;
+    }
+    syncState.group = sync.group;
+    syncState.data = sync;
+    // Different-length files can never loop in step: warn instead of chasing a
+    // target that moves relative to the file, which would look like a stutter.
+    syncState.blocked = !!sync.duration_mismatch;
+    renderSyncWarning(sync);
+    startSyncTicker();
+  }
+
+  function teardownSync() {
+    console.log('[Sync] Leaving group, back to free-running playback');
+    stopSyncTicker();
+    syncState.group = null;
+    syncState.data = null;
+    syncState.blocked = false;
+    syncState.bestRttMs = Infinity;
+    syncState.offsetAt = 0;
+    syncState.driftMs = 0;
+    setPlaybackRate(1);
+    renderSyncWarning(null);
+  }
+
+  function startSyncTicker() {
+    if (syncState.timer) return;
+    syncState.timer = setInterval(syncTick, SYNC_TICK_MS);
+    syncTick();
+  }
+
+  function stopSyncTicker() {
+    if (syncState.timer) {
+      clearInterval(syncState.timer);
+      syncState.timer = null;
+    }
+  }
+
+  function setPlaybackRate(rate) {
+    const video = state.videoElement;
+    if (!video) return;
+    if (Math.abs(video.playbackRate - rate) > 1e-4) {
+      try { video.playbackRate = rate; } catch (e) { /* ignore */ }
+    }
+    syncState.rate = rate;
+  }
+
+  function syncTick() {
+    const video = state.videoElement;
+    const sync = syncState.data;
+    if (!video || !sync) return;
+
+    // Boards without a playing video (image/color backgrounds) have nothing to
+    // align; leave them alone.
+    if (state.bgType === 'image' || state.bgType === 'color' || state.bgType === 'none') return;
+    if (!state.videoLoaded || video.readyState < 1) return;
+    if (!Number.isFinite(video.duration) || video.duration <= 0) return;
+
+    if (syncState.blocked) {
+      setPlaybackRate(1);
+      updateSyncDebugUI();
+      return;
+    }
+
+    const durationMs = Number(sync.duration_ms) > 0
+      ? Number(sync.duration_ms)
+      : video.duration * 1000;
+
+    if (video.paused && state.mode !== 'failsafe') {
+      video.play().catch(() => {});
+    }
+
+    const serverNow = Date.now() + syncState.offsetMs;
+    const anchor = Number(sync.anchor_ms);
+    if (!Number.isFinite(anchor)) return;
+    const targetMs = (((serverNow - anchor) % durationMs) + durationMs) % durationMs;
+    const currentMs = video.currentTime * 1000;
+
+    // Shortest signed distance current → target, wrapped to ±duration/2 so a
+    // loop boundary never reads as a full-length jump.
+    let drift = currentMs - targetMs;
+    if (drift > durationMs / 2) drift -= durationMs;
+    if (drift < -durationMs / 2) drift += durationMs;
+
+    if (Math.abs(drift) > SYNC_SEEK_MS) {
+      let seekTo = targetMs / 1000 + 0.02; // land just past the boundary
+      if (seekTo >= video.duration) seekTo -= video.duration;
+      if (seekTo < 0) seekTo = 0;
+      try { video.currentTime = seekTo; } catch (e) { /* ignore */ }
+      syncState.seeks += 1;
+      setPlaybackRate(1);
+    } else if (Math.abs(drift) > SYNC_NUDGE_MS) {
+      setPlaybackRate(drift < 0 ? SYNC_RATE_UP : SYNC_RATE_DOWN);
+      syncState.nudges += 1;
+    } else {
+      setPlaybackRate(1);
+    }
+
+    syncState.driftMs = Math.round(drift);
+    syncState.targetMs = Math.round(targetMs);
+    syncState.currentMs = Math.round(currentMs);
+    updateSyncDebugUI();
+  }
+
+  function renderSyncWarning(sync) {
+    const el = document.getElementById('sync-warning');
+    const warning = sync && sync.warning ? sync.warning : null;
+    if (syncState.lastWarning !== warning) {
+      syncState.lastWarning = warning;
+      if (warning) console.warn('[Sync]', warning);
+    }
+    if (!el) return;
+    if (warning) {
+      el.textContent = warning;
+      el.classList.remove('hidden');
+    } else {
+      el.textContent = '';
+      el.classList.add('hidden');
+    }
+    updateSyncDebugUI();
+  }
+
+  function updateSyncDebugUI() {
+    const el = document.getElementById('debug-sync');
+    if (!el) return;
+    if (!syncState.group) {
+      el.textContent = '—';
+    } else if (syncState.blocked) {
+      el.textContent = 'DURATION MISMATCH — not syncing';
+    } else {
+      const sign = syncState.driftMs > 0 ? '+' : '';
+      el.textContent = `${sign}${syncState.driftMs}ms · ${syncState.group} · seeks ${syncState.seeks} · rate ${syncState.rate}`;
+    }
+  }
+
   // ── Polling (REST fallback for data sync) ───────────────────────────
   function startPolling() {
     clearInterval(state.pollTimer);
@@ -659,6 +864,7 @@
     if (els.debugRender) {
       els.debugRender.textContent = state.renderMode || '—';
     }
+    updateSyncDebugUI();
   }
 
   // ── Window Resize Handler (fit the design surface to ANY viewport) ──
@@ -902,5 +1108,27 @@
 
   // Export state for debugging
   window.__state = state;
+  // Sync engine telemetry (drift evidence, mismatch state, group name)
+  window.__syncDebug = function () {
+    return {
+      group: syncState.group,
+      driftMs: syncState.driftMs,
+      offsetMs: Math.round(syncState.offsetMs),
+      targetMs: syncState.targetMs,
+      currentMs: syncState.currentMs,
+      rate: syncState.rate,
+      seeks: syncState.seeks,
+      nudges: syncState.nudges,
+      blocked: syncState.blocked,
+      durationMs: syncState.data ? syncState.data.duration_ms : null,
+      anchorMs: syncState.data ? syncState.data.anchor_ms : null,
+      warning: syncState.data ? syncState.data.warning : null,
+      members: syncState.data ? syncState.data.members : null,
+      videoTime: state.videoElement ? state.videoElement.currentTime : null,
+      videoDuration: state.videoElement ? state.videoElement.duration : null,
+      online: state.online,
+      mode: state.mode,
+    };
+  };
 
 })();

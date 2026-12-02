@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { getDb } from '../db/database.js';
+import { buildSyncPayload } from '../lib/sync.js';
 
 const router = Router();
 
@@ -54,6 +55,9 @@ router.get('/:slug/data', (req, res) => {
     // showing the last valid state instead of updating when billing is paused.
     const restaurant = db.prepare('SELECT * FROM restaurants WHERE id = ?').get(screen.restaurant_id);
     const onHold = !!(screen.on_hold || restaurant?.on_hold || restaurant?.payment_status === 'on_hold');
+    // Synchronised playback: only grouped screens carry a `sync` object. An
+    // ungrouped screen's payload is byte-for-byte what it was before.
+    const sync = screen.sync_group ? buildSyncPayload(db, screen, template) : null;
     res.json({
       on_hold: onHold,
       screen: {
@@ -61,8 +65,10 @@ router.get('/:slug/data', (req, res) => {
         name: screen.name,
         orientation: screen.orientation,
         slug: screen.unique_slug,
-        on_hold: onHold
+        on_hold: onHold,
+        sync_group: screen.sync_group || null
       },
+      sync,
       template: template ? {
         id: template.id,
         name: template.name,

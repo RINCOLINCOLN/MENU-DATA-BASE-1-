@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { getDb } from '../db/database.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { buildSyncPayload, getOrCreateAnchorMs, normalizeGroupName } from '../lib/sync.js';
 
 const router = Router();
 router.use(authMiddleware);
@@ -13,7 +14,8 @@ function lookupScreen(db, param, userId) {
   const isUuid = param.includes('-') && param.length === 36;
   const column = isUuid ? 's.id' : 's.unique_slug';
   return db.prepare(`
-    SELECT s.*, r.name as restaurant_name, t.name as template_name, t.video_url, t.config_json
+    SELECT s.*, r.name as restaurant_name, t.name as template_name, t.video_url,
+           t.video_duration_ms, t.config_json
     FROM screens s
     JOIN restaurants r ON s.restaurant_id = r.id
     LEFT JOIN templates t ON s.template_id = t.id
@@ -49,7 +51,7 @@ router.patch('/:id', (req, res) => {
     return res.status(404).json({ error: 'Screen not found' });
   }
 
-  const { name, orientation, template_id, slug, sort_order } = req.body;
+  const { name, orientation, template_id, slug, sort_order, sync_group } = req.body;
   const updates = [];
   const values = [];
 
@@ -57,6 +59,12 @@ router.patch('/:id', (req, res) => {
   if (orientation !== undefined) { updates.push('orientation = ?'); values.push(orientation); }
   if (template_id !== undefined) { updates.push('template_id = ?'); values.push(template_id); }
   if (slug !== undefined) { updates.push('unique_slug = ?'); values.push(slug); }
+  if (sync_group !== undefined) {
+    const group = normalizeGroupName(sync_group);
+    updates.push('sync_group = ?');
+    values.push(group);
+    if (group) getOrCreateAnchorMs(db, group); // anchor exists before any TV asks
+  }
   if (sort_order !== undefined) {
     const n = Number(sort_order);
     if (Number.isNaN(n)) return res.status(400).json({ error: 'sort_order must be a number' });
@@ -72,6 +80,54 @@ router.patch('/:id', (req, res) => {
 
   const updated = db.prepare('SELECT * FROM screens WHERE id = ?').get(screen.id);
   res.json({ screen: updated });
+});
+
+// GET /api/screens/:id/sync — sync-group state for the dashboard screen page
+// (group name, members with their REAL video durations, mismatch warning).
+router.get('/:id/sync', (req, res) => {
+  const db = getDb();
+  const screen = lookupScreen(db, req.params.id, req.user.id);
+  if (!screen) return res.status(404).json({ error: 'Screen not found' });
+  res.json({ sync: buildSyncPayload(db, screen, screen) });
+});
+
+// POST /api/screens/:id/sync { partner_screen_id } — "play in sync with…"
+// Puts BOTH screens in one group and returns the resulting sync state.
+router.post('/:id/sync', (req, res) => {
+  const db = getDb();
+  const screen = lookupScreen(db, req.params.id, req.user.id);
+  if (!screen) return res.status(404).json({ error: 'Screen not found' });
+
+  const partner = lookupScreen(db, String(req.body?.partner_screen_id || ''), req.user.id);
+  if (!partner) return res.status(404).json({ error: 'Partner screen not found' });
+  if (partner.id === screen.id) {
+    return res.status(400).json({ error: 'A screen cannot sync with itself' });
+  }
+
+  // Reuse an existing group if either screen already belongs to one, so
+  // grouping a third TV joins the pair instead of forking a new timeline.
+  const group = screen.sync_group || partner.sync_group
+    || normalizeGroupName(`sync-${screen.unique_slug}-${partner.unique_slug}`);
+
+  const apply = db.transaction(() => {
+    const stmt = db.prepare('UPDATE screens SET sync_group = ? WHERE id = ?');
+    stmt.run(group, screen.id);
+    stmt.run(group, partner.id);
+    getOrCreateAnchorMs(db, group);
+  });
+  apply();
+
+  const updated = lookupScreen(db, screen.id, req.user.id);
+  res.json({ sync: buildSyncPayload(db, updated, updated) });
+});
+
+// DELETE /api/screens/:id/sync — leave the sync group (screen plays alone again)
+router.delete('/:id/sync', (req, res) => {
+  const db = getDb();
+  const screen = lookupScreenForWrite(db, req.params.id, req.user.id);
+  if (!screen) return res.status(404).json({ error: 'Screen not found' });
+  db.prepare('UPDATE screens SET sync_group = NULL WHERE id = ?').run(screen.id);
+  res.json({ sync: null });
 });
 
 // POST /api/screens/reorder — persist ordering of screens within one restaurant

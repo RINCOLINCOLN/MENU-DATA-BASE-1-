@@ -71,6 +71,10 @@ export const api = {
   updateScreen: (screenId, data) =>
     request('PATCH', `/screens/${screenId}`, data),
   getScreenHealth: (slug) => request('GET', `/screens/${slug}/health`),
+  getScreenSync: (screenId) => request('GET', `/screens/${screenId}/sync`),
+  linkScreenSync: (screenId, partnerScreenId) =>
+    request('POST', `/screens/${screenId}/sync`, { partner_screen_id: partnerScreenId }),
+  unlinkScreenSync: (screenId) => request('DELETE', `/screens/${screenId}/sync`),
   deleteScreen: (screenId) => request('DELETE', `/screens/${screenId}`),
   reorderScreens: (screenIds) =>
     request('POST', '/screens/reorder', { screen_ids: screenIds }),

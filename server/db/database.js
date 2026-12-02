@@ -130,6 +130,22 @@ function initSchema(db) {
   if (!screenCols.some(c => c.name === 'sort_order')) {
     db.exec('ALTER TABLE screens ADD COLUMN sort_order INTEGER DEFAULT 0');
   }
+
+  // Migration: synchronised playback — nullable sync_group on screens.
+  // NULL (the default) means "behaves exactly as before": the feature is
+  // opt-in and no existing board changes.
+  if (!screenCols.some(c => c.name === 'sync_group')) {
+    db.exec('ALTER TABLE screens ADD COLUMN sync_group TEXT');
+  }
+  // Persisted per-group epoch anchor. Created once per group and never
+  // recomputed, otherwise the two TVs would never agree on the timeline.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS sync_groups (
+      name TEXT PRIMARY KEY,
+      anchor_ms INTEGER NOT NULL,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+  `);
   // Migration: menu_items — name optional + per-item typography overrides
   // (nullable columns = item inherits its zone's font/color)
   const itemCols = db.prepare('PRAGMA table_info(menu_items)').all();

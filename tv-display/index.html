@@ -75,11 +75,16 @@
     <span><span class="dbg-label">Online:</span> <span id="debug-online">—</span></span>
     <span><span class="dbg-label">Data:</span> <span id="debug-data">—</span></span>
     <span><span class="dbg-label">Render:</span> <span id="debug-render">—</span></span>
+    <span><span class="dbg-label">Sync:</span> <span id="debug-sync">—</span></span>
     <button class="dbg-btn" onclick="__toggleOffline()">Toggle Offline</button>
     <button class="dbg-btn" onclick="__simulateLayout()">Load Layout Demo</button>
     <button class="dbg-btn" onclick="__simulateLegacy()">Load Legacy Demo</button>
     <button class="dbg-btn" onclick="__toggleDebug()">Hide Debug</button>
   </div>
+
+  <!-- Sync-group warning: shown only when the grouped screens carry videos of
+       different lengths (synchronised looping is impossible then). -->
+  <div id="sync-warning" class="hidden"></div>
 
   <script src="layout-model.js"></script>
   <script src="app.js"></script>
