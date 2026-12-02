@@ -41,7 +41,14 @@ const router = Router();
 // GET /api/templates — list all templates (public or user's)
 router.get('/', authMiddleware, (req, res) => {
   const db = getDb();
-  const templates = db.prepare('SELECT * FROM templates ORDER BY created_at DESC').all();
+  // screen_count lets the dashboard tell the owner, before they confirm a
+  // delete, how many screens will be unassigned.
+  const templates = db.prepare(`
+    SELECT t.*,
+           (SELECT COUNT(*) FROM screens s WHERE s.template_id = t.id) AS screen_count
+    FROM templates t
+    ORDER BY t.created_at DESC
+  `).all();
   res.json({ templates });
 });
 

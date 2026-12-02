@@ -4,6 +4,7 @@ import { useToast } from '../contexts/ToastContext'
 import SkeletonLoader from '../components/SkeletonLoader'
 import TextZoneEditor from '../components/TextZoneEditor'
 import TemplatePreview from '../components/TemplatePreview'
+import ConfirmDialog from '../components/ConfirmDialog'
 import api from '../lib/api'
 
 /** Count configured text zones, tolerating string / array / {zones: []} configs. */
@@ -25,6 +26,8 @@ export default function TemplatesPage() {
   const [selectedTemplate, setSelectedTemplate] = useState(null)
   const [editorOpen, setEditorOpen] = useState(false)
   const [editingTemplate, setEditingTemplate] = useState(null)
+  const [pendingDelete, setPendingDelete] = useState(null)
+  const [deleting, setDeleting] = useState(false)
   const { addToast } = useToast()
   const navigate = useNavigate()
 
@@ -32,19 +35,31 @@ export default function TemplatesPage() {
     try {
       const data = await api.getTemplates()
       setTemplates(data.templates || [])
-    } catch {}
+    } catch (err) { addToast(err.message || 'Could not load templates', 'error') }
     setLoading(false)
   }
 
   useEffect(() => { fetchTemplates() }, [])
 
-  const handleDelete = async (templateId) => {
-    if (!confirm('Delete this template? Screens using it will be unassigned.')) return
+  // No window.confirm: it is suppressed in an installed PWA on a phone, which
+  // made Delete a silent no-op. The dialog below is real DOM, always visible.
+  const handleDelete = async (template) => {
+    setDeleting(true)
     try {
-      await api.deleteTemplate(templateId)
-      addToast('Template deleted', 'success')
-      fetchTemplates()
-    } catch (err) { addToast(err.message || 'Delete failed', 'error') }
+      await api.deleteTemplate(template.id)
+      addToast(`Template "${template.name}" deleted`, 'success')
+      setPendingDelete(null)
+      await fetchTemplates()
+    } catch (err) {
+      addToast(err.message || 'Delete failed', 'error')
+      setPendingDelete(null)
+    }
+    setDeleting(false)
+  }
+
+  const screenCount = (t) => {
+    const n = Number(t.screen_count)
+    return Number.isFinite(n) ? n : 0
   }
 
   if (loading) return <SkeletonLoader />
@@ -96,8 +111,8 @@ export default function TemplatesPage() {
                     className="flex-1 text-xs btn-secondary py-1.5">Edit Zones</button>
                   <button onClick={() => { setSelectedTemplate(t); setAssignOpen(true) }}
                     className="flex-1 text-xs btn-secondary py-1.5">Assign</button>
-                  <button onClick={() => handleDelete(t.id)}
-                    className="text-xs py-1.5 px-3 text-red-500 hover:bg-red-50 rounded-lg transition-colors">Delete</button>
+                  <button onClick={() => setPendingDelete(t)}
+                    className="text-xs py-1.5 px-3 text-red-500 hover:bg-red-50 rounded-lg transition-colors min-h-[44px] sm:min-h-0">Delete</button>
                 </div>
               </div>
             </div>
@@ -114,6 +129,16 @@ export default function TemplatesPage() {
           onClose={() => { setEditorOpen(false); setEditingTemplate(null) }}
           onSaved={fetchTemplates} />
       )}
+      <ConfirmDialog
+        open={!!pendingDelete}
+        title={pendingDelete ? `Delete "${pendingDelete.name}"?` : ''}
+        message={pendingDelete && (screenCount(pendingDelete) > 0
+          ? `${screenCount(pendingDelete)} screen${screenCount(pendingDelete) === 1 ? '' : 's'} currently use${screenCount(pendingDelete) === 1 ? 's' : ''} this template. ${screenCount(pendingDelete) === 1 ? 'It' : 'They'} will be unassigned and left without a background video until you assign another. This can't be undone.`
+          : 'No screens are using this template, so nothing else changes. This can\'t be undone.')}
+        busy={deleting}
+        onConfirm={() => handleDelete(pendingDelete)}
+        onCancel={() => { if (!deleting) setPendingDelete(null) }}
+      />
     </div>
   )
 }
